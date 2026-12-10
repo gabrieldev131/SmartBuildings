@@ -25,6 +25,8 @@ class TrackContext:
     frame_number: int = 0
     frame_width: int = 640
     frame_height: int = 480
+    is_stopped: bool = False
+    stopped_seconds: float = 0.0
     yolo_metrics: dict[str, Any] = field(default_factory=dict)
     deepsort_metrics: dict[str, Any] = field(default_factory=dict)
     limiares_percentuais: dict[str, float] = field(default_factory=dict)
@@ -51,6 +53,8 @@ class TrackContext:
             "class_id": self.class_id, "people_in_camera": self.people_in_camera,
             "confidence": round(self.confidence, 4),
             "confidence_pct": round(self.confidence * 100.0, 2),
+            "is_stopped": bool(self.is_stopped),
+            "stopped_seconds": round(float(self.stopped_seconds), 3),
             "bbox_xyxy": [round(float(x), 2) for x in self.bbox],
             "camera_summary": self.camera_summary(),
             "limiares_percentuais": dict(self.limiares_percentuais),

@@ -70,6 +70,8 @@ class StoppedStateTracker(IBehaviorAnalyzer, IStateTracker):
 
     def analyze(self, context: TrackContext) -> BehaviorResult:
         is_stopped, elapsed = self.update_and_evaluate(context.global_id, context.bbox, context.current_time)
+        context.is_stopped = is_stopped
+        context.stopped_seconds = elapsed
         details = f"Pessoa ID {context.global_id} ficou parada em '{context.cam_id}' por {elapsed:.1f}s" if is_stopped else ""
         return BehaviorResult(
             name="stopped",

@@ -29,6 +29,7 @@ class GlobalIdentityManager(IIdentityRepository):
         self.archived_identities: dict[int, GlobalIdentity] = {}
         self.event_log: list[dict] = []
         self._active_stopped_events: dict[tuple[int, str, str], dict] = {}
+        self._identity_stopped_state: dict[int, bool] = {}
         self.camera_telemetry_cache: dict[str, dict] = {}
         self.identity_telemetry_cache: dict[int, dict] = {}
         self.next_global_id, self._last_cleanup_time = 1, 0.0
@@ -52,6 +53,7 @@ class GlobalIdentityManager(IIdentityRepository):
         expiry = self.max_time_lost * 3.0
         for gid in [g for g, ident in self.identities.items() if (current_time - ident.last_seen) > expiry]:
             self.archived_identities[gid] = self.identities.pop(gid)
+            self._identity_stopped_state.pop(gid, None)
 
     def _enrich_event_telemetry(self, row: dict, gid: int, cam_id: str, dist: float, telemetry: Optional[dict] = None) -> None:
         if telemetry:
@@ -70,6 +72,7 @@ class GlobalIdentityManager(IIdentityRepository):
             "people_in_camera": int(src.get("people_in_camera", max(1, len(self.identities)))),
             "object_class": str(src.get("object_class", "person")), "class_id": int(src.get("class_id", 0)),
             "confidence_pct": float(src.get("confidence_pct", 100.0)), "reid_similarity_pct": reid_sim_pct,
+            "is_stopped": bool(row.get("is_stopped", self._identity_stopped_state.get(gid, False))),
             "limiares_percentuais": limiares, "camera_summary": dict(src.get("camera_summary", {})),
             "yolo": dict(src.get("yolo", {})), "deepsort": dict(src.get("deepsort", {})),
         })
@@ -78,7 +81,9 @@ class GlobalIdentityManager(IIdentityRepository):
         row = {
             "event_type": ev_type, "global_id": gid, "camera_id": cam_id, "origin_camera": origin,
             "next_camera": nxt, "timestamp_in": t_in, "timestamp_out": t_out,
-            "duration_seconds": max(0.0, t_out - t_in), "stopped_seconds": 0.0,
+            "duration_seconds": max(0.0, t_out - t_in),
+            "is_stopped": bool(self._identity_stopped_state.get(gid, False)),
+            "stopped_seconds": 0.0,
             "reid_distance": float(dist), "details": details,
         }
         row.update(extra)
@@ -140,6 +145,8 @@ class GlobalIdentityManager(IIdentityRepository):
             ev = self._active_stopped_events.pop(key)
             ev["global_id"] = target_id
             self._active_stopped_events[(target_id, cam_id, key[2])] = ev
+        if prov_id in self._identity_stopped_state:
+            self._identity_stopped_state[target_id] = self._identity_stopped_state.get(target_id, False) or self._identity_stopped_state.pop(prov_id)
 
     def _merge_provisional_into_existing(self, prov_id: int, target_id: int, feat: Optional[np.ndarray], bbox: list[float], cam_id: str, current_time: float, dist: float) -> int:
         prov, target = self.identities.get(prov_id), self.identities.get(target_id)
@@ -156,6 +163,7 @@ class GlobalIdentityManager(IIdentityRepository):
         if self.next_global_id == prov_id + 1:
             self.next_global_id = prov_id
         if switched:
+            self._identity_stopped_state[target_id] = False
             self._log_event("CAMERA_TRANSITION", target_id, cam_id, old_cam, cam_id, prev_seen, entry_ts, dist, f"Pessoa ID {target_id} moveu-se de '{old_cam}' para '{cam_id}'")
         return target_id
 
@@ -166,6 +174,7 @@ class GlobalIdentityManager(IIdentityRepository):
             self._check_and_update_clusters(ident, cam_id, current_time, reid_distance=raw_dist)
         feat_upd = None if self._is_near_edge(bbox) else feat
         if ident.update(feat_upd, bbox, cam_id, current_time, self.switch_cooldown, raw_dist, force_transition=(old_cam != cam_id)):
+            self._identity_stopped_state[match_id] = False
             msg = f"Pessoa ID {match_id} moveu-se de '{old_cam}' para '{cam_id}'"
             logging.info(f"Re-ID Evento: {msg}")
             self._log_event("CAMERA_TRANSITION", match_id, cam_id, old_cam, cam_id, prev_seen, current_time, raw_dist, msg)
@@ -208,6 +217,7 @@ class GlobalIdentityManager(IIdentityRepository):
             if prev_cam != cam_id and new_feature_vector is not None and ident.match_score(new_feature_vector, cam_id=cam_id) > (self.inter_camera_threshold * 1.15):
                 return global_id
             if ident.update(feat_upd, bbox, cam_id, current_time, switch_cooldown=self.switch_cooldown) and prev_cam != cam_id:
+                self._identity_stopped_state[global_id] = False
                 self._check_and_update_clusters(ident, cam_id, current_time)
                 self._log_event("CAMERA_TRANSITION", global_id, cam_id, prev_cam, cam_id, prev_seen, current_time, 0.0, f"Pessoa ID {global_id} transitou de '{prev_cam}' para '{cam_id}'")
             return global_id
@@ -222,15 +232,25 @@ class GlobalIdentityManager(IIdentityRepository):
         ident = self.identities.get(gid)
         dist = float(ident.passage_records[-1].get("reid_distance", 0.0)) if (ident and ident.passage_records) else 0.0
         desc = details or f"Evento '{ev_type}' para ID {gid} em '{cam_id}' ({duration:.1f}s)"
+        is_stopped = True if behavior_name == "stopped" else (
+            True if (telemetry and telemetry.get("is_stopped") is True)
+            else bool(self._identity_stopped_state.get(gid, telemetry.get("is_stopped", False) if telemetry else False))
+        )
+        stopped_secs = (
+            duration if behavior_name == "stopped"
+            else (float(telemetry["stopped_seconds"]) if (telemetry and "stopped_seconds" in telemetry) else 0.0)
+        )
         is_new = key not in self._active_stopped_events
         ev = self._active_stopped_events.get(key) or {
             "event_type": ev_type, "global_id": gid, "camera_id": cam_id, "origin_camera": cam_id, "next_camera": cam_id,
             "timestamp_in": current_time - duration, "timestamp_out": current_time, "duration_seconds": duration,
-            "stopped_seconds": duration if behavior_name == "stopped" else 0.0, "reid_distance": dist, "details": desc,
+            "is_stopped": is_stopped, "stopped_seconds": stopped_secs, "reid_distance": dist, "details": desc,
         }
-        ev.update({"timestamp_out": current_time, "duration_seconds": duration, "details": desc, "reid_distance": dist})
-        if behavior_name == "stopped":
-            ev["stopped_seconds"] = duration
+        ev.update({
+            "timestamp_out": current_time, "duration_seconds": duration,
+            "is_stopped": is_stopped, "stopped_seconds": stopped_secs,
+            "details": desc, "reid_distance": dist,
+        })
         self._enrich_event_telemetry(ev, gid, cam_id, dist, telemetry)
         if is_new:
             self._active_stopped_events[key] = ev
@@ -240,6 +260,8 @@ class GlobalIdentityManager(IIdentityRepository):
     def record_behavior_event(self, global_id: int, cam_id: str, behavior_name: str, event_type: str, is_active: bool, duration_seconds: float, current_time: float, details: str = "", telemetry: Optional[dict] = None) -> None:
         with self._lock:
             ident = self.identities.get(global_id)
+            if behavior_name == "stopped" and (ident is None or ident.current_camera == cam_id):
+                self._identity_stopped_state[global_id] = bool(is_active)
             if ident is not None and ident.current_camera == cam_id and behavior_name == "stopped" and is_active and duration_seconds > 0.0:
                 ident.update_stopped_duration(cam_id, duration_seconds, current_time)
             key = (global_id, cam_id, behavior_name)

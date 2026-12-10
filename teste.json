@@ -8,6 +8,7 @@
     "timestamp_in": 1795631399.283829,
     "timestamp_out": 1795631418.7199981,
     "duration_seconds": 19.436169147491455,
+    "is_stopped": false,
     "stopped_seconds": 0.0,
     "reid_distance": 0.0,
     "details": "Calma_Nathalia | Cam='cam1' | Pessoas=1 (5.6%) | ID=4 (Local=4) | Classe='person' | Conf=42.1% | Vel=0.6px/s",

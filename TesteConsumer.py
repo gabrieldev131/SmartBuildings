@@ -28,14 +28,12 @@ try:
         cam_id = data.get("camera_id")
         people_count = data.get("people_in_camera")
         obj_class = data.get("object_class")
+        is_stopped = data.get("is_stopped")
         limiares = data.get("limiares_percentuais", {})
         yolo_info = data.get("yolo", {})
         deepsort_info = data.get("deepsort", {})
 
-        if cam_id == "cam2":
-            print(
-                data.get("deepsort", {}).get("age")
-            )
+        print(data)
 except KeyboardInterrupt:
     pass
 finally:

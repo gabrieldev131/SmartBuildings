@@ -16,13 +16,18 @@ class CalmaNathaliaProducer(IBehaviorAnalyzer):
         self.first_seen: dict[tuple[int, str], float] = {}
         self.last_emitted: dict[tuple[int, str], float] = {}
         self.last_people_count: dict[str, int] = {}
+        self.last_stopped_state: dict[tuple[int, str], bool] = {}
 
-    def _should_emit(self, key: tuple[int, str], cam_id: str, people_count: int, current_time: float) -> bool:
+    def _should_emit(
+        self, key: tuple[int, str], cam_id: str, people_count: int, current_time: float, is_stopped: bool = False
+    ) -> bool:
         prev_t = self.last_emitted.get(key)
         count_changed = self.last_people_count.get(cam_id) != people_count
-        if prev_t is None or count_changed or (current_time - prev_t) >= self.emit_interval:
+        stopped_changed = self.last_stopped_state.get(key) != is_stopped
+        if prev_t is None or count_changed or stopped_changed or (current_time - prev_t) >= self.emit_interval:
             self.last_emitted[key] = current_time
             self.last_people_count[cam_id] = people_count
+            self.last_stopped_state[key] = is_stopped
             return True
         return False
 
@@ -33,14 +38,16 @@ class CalmaNathaliaProducer(IBehaviorAnalyzer):
         return (
             f"Calma_Nathalia | Cam='{ctx.cam_id}' | Pessoas={ctx.people_in_camera} ({occ_pct:.1f}%) | "
             f"ID={ctx.global_id} (Local={ctx.local_id}) | Classe='{ctx.object_class}' | "
-            f"Conf={conf_pct:.1f}% | Vel={spd:.1f}px/s"
+            f"Conf={conf_pct:.1f}% | Vel={spd:.1f}px/s | Parado={ctx.is_stopped}"
         )
 
     def analyze(self, track_context: TrackContext) -> BehaviorResult:
         key = (track_context.global_id, track_context.cam_id)
         self.first_seen.setdefault(key, track_context.current_time)
         elapsed = max(0.0, track_context.current_time - self.first_seen[key])
-        emit = self._should_emit(key, track_context.cam_id, track_context.people_in_camera, track_context.current_time)
+        emit = self._should_emit(
+            key, track_context.cam_id, track_context.people_in_camera, track_context.current_time, track_context.is_stopped
+        )
         payload = track_context.to_telemetry_dict()
         payload["kafka_topic"] = self.topic
         return BehaviorResult(
