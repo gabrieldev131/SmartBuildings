@@ -7,7 +7,7 @@ import threading
 import numpy as np
 import torch
 import torchvision.models as models
-from torchvision.ops import box_iou, nms, roi_align
+from torchvision.ops import batched_nms, box_iou, roi_align
 from ultralytics import YOLO
 
 from vision.featureExtractor import EMBEDDING_DIM, extract_multistripe_embeddings_from_maps
@@ -28,43 +28,48 @@ class BatchInferenceEngine:
         self.conf_low, self.iou_thresh = getattr(config, "YOLO_CONF_LOW", 0.35), getattr(config, "YOLO_IOU_THRESHOLD", 0.50)
         self.min_w, self.min_h = float(getattr(config, "MIN_BOX_WIDTH", 16)), float(getattr(config, "MIN_BOX_HEIGHT", 34))
         self.min_ar, self.max_ar = float(getattr(config, "MIN_ASPECT_RATIO", 0.18)), float(getattr(config, "MAX_ASPECT_RATIO", 0.95))
+        self.obj_min_w, self.obj_min_h = float(getattr(config, "OBJECT_MIN_BOX_WIDTH", 14)), float(getattr(config, "OBJECT_MIN_BOX_HEIGHT", 14))
+        self.obj_min_ar, self.obj_max_ar = float(getattr(config, "OBJECT_MIN_ASPECT_RATIO", 0.15)), float(getattr(config, "OBJECT_MAX_ASPECT_RATIO", 5.0))
         self.class_names: dict[int, str] = {0: "person"}
-        self.last_raw_total: int = 0
-        self.last_class_ids_list: list[np.ndarray] = []
-        self._lock = threading.Lock()
+        self.last_raw_total, self.last_class_ids_list = 0, []
+        self._lock, self._slots = threading.Lock(), {}
         self._stream = torch.cuda.Stream(device=self.device) if self.use_gpu else None
         self.net = self._init_yolo_detector()
         self._init_reid_backbone()
-        self._slots: dict[int, GraphSlot] = {}
         logging.info(f"[BatchInferenceEngine] Inicializado em {self.device} (USE_GPU={self.use_gpu}, CUDAGraphs={self.use_cuda_graphs})")
 
     def _init_yolo_detector(self) -> torch.nn.Module:
         yolo = YOLO(self.config.YOLO_MODEL_PATH, task="detect", verbose=False)
         self.class_names = dict(getattr(yolo, "names", {0: "person"}))
-        target_cls = tuple(int(c) for c in getattr(self.config, "YOLO_TARGET_CLASSES", (0,))) or (0,)
+        raw_cls = getattr(self.config, "YOLO_TARGET_CLASSES", (0,))
+        target_cls = tuple(int(c) for c in raw_cls) if raw_cls else ()
+        self._person_only = target_cls == (0,)
+        self._target_cls_idx = torch.tensor(target_cls, device=self.device, dtype=torch.long) if (target_cls and not self._person_only) else None
         dummy = torch.zeros((1, 3, self.height, self.width), device=self.device, dtype=self._dtype)
         yolo.predict(dummy, device=self.device, half=self.use_gpu, verbose=False)
         net = yolo.model.to(self.device, dtype=self._dtype).eval()
         head = net.model[-1]
-        head.postprocess = lambda preds: self._postprocess_predictions(preds, head.nc, self.max_dets, target_cls)
+        head.postprocess = lambda preds: self._postprocess_predictions(preds, head.nc, self.max_dets, self._target_cls_idx, self._person_only)
         return net
 
     @staticmethod
-    def _postprocess_predictions(preds: torch.Tensor, nc: int, max_dets: int, target_classes: tuple[int, ...]) -> torch.Tensor:
+    def _postprocess_predictions(preds: torch.Tensor, nc: int, max_dets: int, target_idx: torch.Tensor | None, person_only: bool = True) -> torch.Tensor:
         boxes, scores = preds.split([4, nc], dim=-1)
-        if target_classes == (0,):
+        if person_only:
             p_scores = scores[..., 0:1]
             valid = (p_scores >= scores[..., 1:].amax(dim=-1, keepdim=True) * 1.6) & ((scores[..., 56:63].amax(dim=-1, keepdim=True) <= 0.08) | (p_scores >= 0.75))
             cls_scores, cls_ids = torch.where(valid, p_scores, torch.zeros_like(p_scores)), torch.zeros_like(p_scores)
+        elif target_idx is None:
+            cls_scores, arg = scores.max(dim=-1, keepdim=True)
+            cls_ids = arg.to(scores.dtype)
         else:
-            t_idx = torch.tensor(target_classes, device=scores.device, dtype=torch.long)
-            cls_scores, sub_arg = scores.index_select(-1, t_idx).max(dim=-1, keepdim=True)
-            cls_ids = t_idx[sub_arg].to(scores.dtype)
+            cls_scores, sub_arg = scores.index_select(-1, target_idx).max(dim=-1, keepdim=True)
+            cls_ids = target_idx[sub_arg].to(scores.dtype)
         top_scores, idx = cls_scores.topk(max_dets, dim=1)
         return torch.cat([boxes.gather(1, idx.expand(-1, -1, 4)), top_scores, cls_ids.gather(1, idx)], dim=-1)
 
     def get_class_name(self, class_id: int) -> str:
-        return str(self.class_names.get(int(class_id), "person"))
+        return str(self.class_names.get(int(class_id), f"class_{int(class_id)}"))
 
     def _init_reid_backbone(self) -> None:
         self.backbone = models.mobilenet_v3_small(weights=models.MobileNet_V3_Small_Weights.DEFAULT).features.to(self.device, dtype=self._dtype).eval()
@@ -137,50 +142,56 @@ class BatchInferenceEngine:
         self._execute_slot_on_device(slot, p_in, buf_idx)
         return slot, buf_idx
 
+    def _compute_valid_mask(self, x1: np.ndarray, x2: np.ndarray, w: np.ndarray, h: np.ndarray, confs: np.ndarray, cls_ids: np.ndarray) -> np.ndarray:
+        ar, area = w / np.maximum(1.0, h), w * h
+        is_person = cls_ids == 0
+        sliver = ((x1 <= 3.0) | (x2 >= self.width - 3.0)) & (w < 22.0) & (confs < 0.58)
+        person_ok = (w >= self.min_w) & (h >= self.min_h) & (ar >= self.min_ar) & (ar <= self.max_ar) & (~sliver)
+        obj_ok = (w >= self.obj_min_w) & (h >= self.obj_min_h) & (ar >= self.obj_min_ar) & (ar <= self.obj_max_ar)
+        return (confs >= self.conf_low) & (area <= float(self.width * self.height) * 0.60) & np.where(is_person, person_ok, obj_ok)
+
     def _filter_single_camera(self, c_dets: np.ndarray, c_feats: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         x1, y1 = np.clip(c_dets[:, 0], 0.0, self.width), np.clip(c_dets[:, 1], 0.0, self.height)
         x2, y2 = np.clip(c_dets[:, 2], 0.0, self.width), np.clip(c_dets[:, 3], 0.0, self.height)
         confs, cls_ids, w, h = c_dets[:, 4], c_dets[:, 5].astype(np.int32), x2 - x1, y2 - y1
-        ar, area = w / np.maximum(1.0, h), w * h
         self.last_raw_total = int(np.sum(confs >= (self.conf_low * 0.5)))
-        sliver = ((x1 <= 3.0) | (x2 >= self.width - 3.0)) & (w < 22.0) & (confs < 0.58)
-        valid = (confs >= self.conf_low) & (w >= self.min_w) & (h >= self.min_h) & (ar >= self.min_ar) & (ar <= self.max_ar) & (area <= float(self.width * self.height) * 0.60) & (~sliver)
+        valid = self._compute_valid_mask(x1, x2, w, h, confs, cls_ids)
         if not np.any(valid):
             return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0, EMBEDDING_DIM), dtype=np.float32), np.empty((0,), dtype=np.int32)
         v_boxes = np.column_stack((x1[valid], y1[valid], x2[valid], y2[valid])).astype(np.float32)
         v_confs, v_feats, v_cls = confs[valid].astype(np.float32), c_feats[valid].copy(), cls_ids[valid]
         if len(v_boxes) > 1:
-            keep = self._filter_boxes_torchvision(v_boxes, v_confs)
+            keep = self._filter_boxes_torchvision(v_boxes, v_confs, v_cls)
             v_boxes, v_confs, v_feats, v_cls = v_boxes[keep], v_confs[keep], v_feats[keep], v_cls[keep]
         return v_boxes, v_confs, v_feats, v_cls
 
-    def synchronize_and_filter(self, slot: GraphSlot, buf_idx: int) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    def synchronize_and_filter(self, slot: GraphSlot, buf_idx: int) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
         if self._stream is not None:
             self._stream.synchronize()
         dets_b = slot.pinned_dets[buf_idx].numpy()
         feats_b = slot.pinned_feats[buf_idx].numpy()
         filtered = [self._filter_single_camera(dets_b[c], feats_b[c]) for c in range(slot.batch_size)]
         self.last_class_ids_list = [f[3] for f in filtered]
-        return [(f[0], f[1], f[2]) for f in filtered]
+        return filtered
 
-    def _filter_boxes_torchvision(self, boxes: np.ndarray, scores: np.ndarray) -> np.ndarray:
-        boxes_t, scores_t = torch.from_numpy(boxes), torch.from_numpy(scores)
-        keep_idx = nms(boxes_t, scores_t, self.iou_thresh)
+    def _filter_boxes_torchvision(self, boxes: np.ndarray, scores: np.ndarray, class_ids: np.ndarray) -> np.ndarray:
+        boxes_t, scores_t, cls_t = torch.from_numpy(boxes), torch.from_numpy(scores), torch.from_numpy(class_ids)
+        keep_idx = batched_nms(boxes_t, scores_t, cls_t, self.iou_thresh)
         if len(keep_idx) <= 1:
             return keep_idx.numpy()
-        b, s = boxes_t[keep_idx], scores_t[keep_idx]
+        b, s, c = boxes_t[keep_idx], scores_t[keep_idx], cls_t[keep_idx]
         w, h = (b[:, 2] - b[:, 0]).clamp(min=1.0), (b[:, 3] - b[:, 1]).clamp(min=1.0)
         cx, areas = 0.5 * (b[:, 0] + b[:, 2]), w * h
         inter_wh = (torch.minimum(b[:, None, 2:], b[None, :, 2:]) - torch.maximum(b[:, None, :2], b[None, :, :2])).clamp(min=0.0)
         io_min = (inter_wh[:, :, 0] * inter_wh[:, :, 1]) / torch.minimum(areas[:, None], areas[None, :])
         iou = box_iou(b, b)
-        lower = torch.triu(torch.ones((len(b), len(b)), dtype=torch.bool), diagonal=1)
+        same_lower = torch.triu(torch.ones((len(b), len(b)), dtype=torch.bool), diagonal=1) & (c[:, None] == c[None, :])
         dx = torch.abs(cx[:, None] - cx[None, :]) / torch.maximum(w[:, None], w[None, :])
         scale = torch.minimum(h[:, None], h[None, :]) / torch.maximum(h[:, None], h[None, :])
-        suppressed = ((lower & (iou > 0.44) & (dx < 0.15) & (scale > 0.78)) | (lower & (io_min > 0.84) & (scale < 0.72) & (dx < 0.20) & (s[None, :] < 0.55))).any(dim=0)
+        suppressed = ((same_lower & (iou > 0.44) & (dx < 0.15) & (scale > 0.78)) | (same_lower & (io_min > 0.84) & (scale < 0.72) & (dx < 0.20) & (s[None, :] < 0.55))).any(dim=0)
         return keep_idx[~suppressed].numpy()
 
-    def infer_batch(self, frames: list[np.ndarray]) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    def infer_batch(self, frames: list[np.ndarray]) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
         with self._lock:
             slot, buf_idx = self.launch_async(frames, buf_idx=0)
             return self.synchronize_and_filter(slot, buf_idx)

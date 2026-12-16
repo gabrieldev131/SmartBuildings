@@ -7,19 +7,17 @@ from scipy.spatial.distance import cdist
 class GlobalIdentity:
     """Domain Entity storing appearance descriptors and per-camera passages for a tracked person."""
 
-    def __init__(self, global_id: int, initial_feature: np.ndarray, bbox: list[float], initial_cam_id: str, start_time: float, max_gallery_size: int = 32):
+    def __init__(self, global_id: int, initial_feature: np.ndarray, bbox: list[float], initial_cam_id: str, start_time: float, max_gallery_size: int = 32, object_class: str = "person", class_id: int = 0):
         self.global_id = global_id
+        self.object_class, self.class_id = str(object_class), int(class_id)
         unit_feat = self._normalize(initial_feature)
         self.ema_feature: np.ndarray = unit_feat.copy()
         self.camera_ema_features: dict[str, np.ndarray] = {initial_cam_id: unit_feat.copy()}
         self._gallery_matrix: np.ndarray = unit_feat.reshape(1, -1)
-        self.max_gallery_size = max_gallery_size
-        self.update_count = 1
+        self.max_gallery_size, self.update_count = max_gallery_size, 1
         self.last_bbox = list(bbox)
         self.last_bbox_per_camera: dict[str, list[float]] = {initial_cam_id: list(bbox)}
-        self.first_seen = start_time
-        self.last_seen = start_time
-        self._last_switch_time = start_time
+        self.first_seen = self.last_seen = self._last_switch_time = start_time
         self.current_camera = initial_cam_id
         self.last_seen_per_camera: dict[str, float] = {initial_cam_id: start_time}
         self.passage_records: list[dict] = [self._make_passage(1, initial_cam_id, "Entrada", start_time, bbox, 0.0)]

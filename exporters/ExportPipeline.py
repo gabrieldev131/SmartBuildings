@@ -28,7 +28,7 @@ class ExportPipeline:
         for exporter in self.exporters:
             exporter.on_event(event)
 
-    def _make_summary_row(self, gid: int, cluster: str, origin: str, next_env: str, cams: list[str], t_in: float, t_out: float, stopped: float) -> dict:
+    def _make_summary_row(self, gid: int, cluster: str, origin: str, next_env: str, cams: list[str], t_in: float, t_out: float, stopped: float, obj_class: str = "person", class_id: int = 0) -> dict:
         merged = self.cluster_manager.get_cluster_label(cluster)
         path_str, dur = " -> ".join(cams), max(0.0, t_out - t_in)
         row = {
@@ -37,12 +37,12 @@ class ExportPipeline:
             "merged_cameras": merged, "cameras_path": path_str, "timestamp_in": t_in,
             "timestamp_out": t_out, "duration_seconds": dur,
             "reid_distance": 0.0, "reid_similarity_pct": 100.0, "people_in_camera": 1,
-            "object_class": "person", "class_id": 0, "confidence_pct": 100.0,
+            "object_class": obj_class, "class_id": class_id, "confidence_pct": 100.0,
             "details": f"Resumo Ambiente: ID {gid} em 'Ambiente_{cluster}' por {dur:.2f}s",
         }
         return self.schema.apply_to_row(row, {"stopped_seconds": stopped})
 
-    def aggregate_by_clusters(self, global_id: int, raw_history: list[dict]) -> list[dict]:
+    def aggregate_by_clusters(self, global_id: int, raw_history: list[dict], obj_class: str = "person", class_id: int = 0) -> list[dict]:
         if not raw_history:
             return []
         summaries, cams = [], [raw_history[0]["camera_id"]]
@@ -55,9 +55,9 @@ class ExportPipeline:
                 if cams[-1] != rec["camera_id"]:
                     cams.append(rec["camera_id"])
             else:
-                summaries.append(self._make_summary_row(global_id, curr, origin, f"Ambiente_{cl}", cams, t_in, t_out, stop_sum))
+                summaries.append(self._make_summary_row(global_id, curr, origin, f"Ambiente_{cl}", cams, t_in, t_out, stop_sum, obj_class, class_id))
                 origin, curr, t_in, t_out, stop_sum, cams = f"Ambiente_{curr}", cl, rec["timestamp_in"], rec["timestamp_out"], float(rec.get("stopped_seconds", 0.0)), [rec["camera_id"]]
-        summaries.append(self._make_summary_row(global_id, curr, origin, "Saida", cams, t_in, t_out, stop_sum))
+        summaries.append(self._make_summary_row(global_id, curr, origin, "Saida", cams, t_in, t_out, stop_sum, obj_class, class_id))
         return summaries
 
     def _build_event_row(self, ev: dict, all_identities: dict) -> dict:
@@ -80,7 +80,7 @@ class ExportPipeline:
         }
         return self.schema.apply_to_row(row, ev)
 
-    def _build_passage_row(self, gid: int, rec: dict, full_path: str) -> dict:
+    def _build_passage_row(self, gid: int, rec: dict, full_path: str, obj_class: str = "person", class_id: int = 0) -> dict:
         cam_id = rec["camera_id"]
         root, merged = self.cluster_manager.find(cam_id), self.cluster_manager.get_cluster_label(cam_id)
         dur, dist = float(rec["duration_seconds"]), float(rec["reid_distance"])
@@ -91,7 +91,7 @@ class ExportPipeline:
             "timestamp_in": float(rec["timestamp_in"]), "timestamp_out": float(rec["timestamp_out"]),
             "duration_seconds": dur,
             "reid_distance": dist, "reid_similarity_pct": round(max(0.0, 1.0 - dist) * 100.0, 2),
-            "people_in_camera": 1, "object_class": "person", "class_id": 0, "confidence_pct": 100.0,
+            "people_in_camera": 1, "object_class": obj_class, "class_id": class_id, "confidence_pct": 100.0,
             "details": f"Passagem: ID {gid} em '{cam_id}' ({dur:.2f}s) | Trajeto: [{full_path}]",
         }
         return self.schema.apply_to_row(row, {"stopped_seconds": float(rec["stopped_seconds"])})
@@ -119,10 +119,12 @@ class ExportPipeline:
             return []
         rows = [self._build_event_row(ev, all_identities) for ev in events_copy]
         for gid in sorted(all_identities.keys()):
-            raw = all_identities[gid].get_raw_history()
+            ident = all_identities[gid]
+            raw = ident.get_raw_history()
+            obj_cls, cid = getattr(ident, "object_class", "person"), int(getattr(ident, "class_id", 0))
             full_path = " -> ".join(r["camera_id"] for r in raw)
-            rows.extend(self._build_passage_row(gid, rec, full_path) for rec in raw)
-            rows.extend(self.aggregate_by_clusters(gid, raw))
+            rows.extend(self._build_passage_row(gid, rec, full_path, obj_cls, cid) for rec in raw)
+            rows.extend(self.aggregate_by_clusters(gid, raw, obj_cls, cid))
         rows.sort(key=lambda r: (1 if r["event_type"] == "AMBIENTE_SUMMARY" else 0, r["timestamp_in"]))
         return [self._format_record(i, r) for i, r in enumerate(rows, start=1)]
 

@@ -94,14 +94,17 @@ class CameraWorker:
         iou_mat.fill_diagonal_(0.0)
         return (iou_mat.amax(dim=1) < thresh).tolist()
 
-    def _resolve_detection_classes(self, count: int) -> list[tuple[int, str]]:
+    def _resolve_detection_classes(self, count: int, class_ids: Optional[np.ndarray] = None) -> list[tuple[int, str]]:
         eng = self._inference_engine
-        cls_list = getattr(eng, "last_class_ids_list", []) if eng is not None else []
-        arr = next((a for a in cls_list if len(a) == count), np.zeros(count, dtype=np.int32))
+        if class_ids is not None and len(class_ids) == count:
+            arr = class_ids
+        else:
+            cls_list = getattr(eng, "last_class_ids_list", []) if eng is not None else []
+            arr = next((a for a in cls_list if len(a) == count), np.zeros(count, dtype=np.int32))
         return [(int(c), eng.get_class_name(int(c)) if eng is not None else "person") for c in arr]
 
-    def _update_tracker(self, boxes_xyxy: np.ndarray, confs: np.ndarray, feats: np.ndarray) -> list:
-        all_cls = self._resolve_detection_classes(len(confs))
+    def _update_tracker(self, boxes_xyxy: np.ndarray, confs: np.ndarray, feats: np.ndarray, class_ids: Optional[np.ndarray] = None) -> list:
+        all_cls = self._resolve_detection_classes(len(confs), class_ids)
         keep = confs >= self.conf_high
         boxes, scores, embeds = boxes_xyxy[keep], confs[keep], feats[keep]
         kept_cls = [c for c, k in zip(all_cls, keep) if k]
@@ -143,6 +146,8 @@ class CameraWorker:
 
     @staticmethod
     def _is_duplicate_pair(ti, tj, iou_val: float) -> bool:
+        if int(getattr(ti, "class_id", 0)) != int(getattr(tj, "class_id", 0)):
+            return False
         sim = float(np.dot(ti.get_feature(), tj.get_feature()))
         thresh = 0.70 if (ti.time_since_update == 0 and tj.time_since_update == 0) else 0.52
         return iou_val > thresh and sim > 0.74
@@ -195,9 +200,10 @@ class CameraWorker:
                     other_t.state = TrackState.Deleted
 
     def _assign_new_global_id(
-        self, tracks: list, local_id: int, feat: np.ndarray, box: list[float], current_time: float, blocked_ids: set[int]
+        self, tracks: list, local_id: int, feat: np.ndarray, box: list[float], current_time: float, blocked_ids: set[int],
+        object_class: str = "person", class_id: int = 0,
     ) -> int:
-        gid = self.global_manager.get_or_create_global_id(feat, box, self.cam_id, current_time, blocked_ids)
+        gid = self.global_manager.get_or_create_global_id(feat, box, self.cam_id, current_time, blocked_ids, object_class, class_id)
         self._retire_replaced_tracks(tracks, local_id, gid)
         self.local_to_global_map[local_id] = gid
         return gid
@@ -212,13 +218,16 @@ class CameraWorker:
             return gid
         feat = track.get_feature() if is_isolated else None
         resolved = self.global_manager.update_existing_identity(gid, feat, box, self.cam_id, current_time, blocked_ids)
-        return self._handle_resolved_id(tracks, local_id, gid, resolved, track.get_feature(), box, current_time, blocked_ids)
+        return self._handle_resolved_id(tracks, track, local_id, gid, resolved, track.get_feature(), box, current_time, blocked_ids)
 
     def _handle_resolved_id(
-        self, tracks: list, local_id: int, old_gid: int, resolved: Optional[int], feat: np.ndarray, box: list[float], current_time: float, blocked_ids: set[int]
+        self, tracks: list, track, local_id: int, old_gid: int, resolved: Optional[int], feat: np.ndarray, box: list[float], current_time: float, blocked_ids: set[int]
     ) -> int:
         if resolved is None:
-            return self._assign_new_global_id(tracks, local_id, feat, box, current_time, blocked_ids - {old_gid})
+            return self._assign_new_global_id(
+                tracks, local_id, feat, box, current_time, blocked_ids - {old_gid},
+                str(track.det_class or "person"), int(getattr(track, "class_id", 0)),
+            )
         if resolved != old_gid:
             self._retire_replaced_tracks(tracks, local_id, resolved)
             self.local_to_global_map[local_id] = resolved
@@ -229,7 +238,10 @@ class CameraWorker:
     ) -> int:
         local_id = int(track.track_id)
         if local_id not in self.local_to_global_map:
-            return self._assign_new_global_id(tracks, local_id, track.get_feature(), box, current_time, blocked_ids)
+            return self._assign_new_global_id(
+                tracks, local_id, track.get_feature(), box, current_time, blocked_ids,
+                str(track.det_class or "person"), int(getattr(track, "class_id", 0)),
+            )
         return self._sync_existing_global_id(tracks, track, box, is_isolated, current_time, blocked_ids)
 
     def _build_limiares_percentuais(self, people_count: int, yolo_m: dict, ds_m: dict) -> dict[str, float]:
@@ -308,7 +320,8 @@ class CameraWorker:
 
     def process_detections(
         self, frame: np.ndarray, boxes_xyxy: np.ndarray, confs: np.ndarray,
-        feats: np.ndarray, current_time: Optional[float] = None,
+        feats: np.ndarray, class_ids: Optional[np.ndarray] = None,
+        current_time: Optional[float] = None,
         override_fps: Optional[float] = None, is_new_frame: bool = True,
     ) -> np.ndarray:
         current_time = self._update_fps(current_time, override_fps)
@@ -316,7 +329,7 @@ class CameraWorker:
             return self._render_cached_frame(frame)
 
         self.frame_counter += 1
-        tracks = self._update_tracker(boxes_xyxy, confs, feats)
+        tracks = self._update_tracker(boxes_xyxy, confs, feats, class_ids)
         self._retire_migrated_tracks(tracks)
         self._cleanup_local_map(tracks)
         self._render_active_tracks(frame, tracks, current_time)
@@ -324,8 +337,8 @@ class CameraWorker:
         return frame
 
     def process_frame(self, frame: np.ndarray) -> np.ndarray:
-        boxes_xyxy, confs, feats = self._get_or_init_engine().infer_batch([frame])[0]
-        return self.process_detections(frame, boxes_xyxy, confs, feats)
+        boxes_xyxy, confs, feats, cls_ids = self._get_or_init_engine().infer_batch([frame])[0]
+        return self.process_detections(frame, boxes_xyxy, confs, feats, cls_ids)
 
     def cleanup(self) -> None:
         print(f"[Worker-{self.cam_id}] Recursos libertados.")

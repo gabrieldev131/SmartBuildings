@@ -49,5 +49,6 @@ class BehaviorPipeline:
                 color = result.color_override
             self._notify_manager(context, result, global_manager, force_sync)
 
-        label = f"ID:{context.global_id}" + (f" {' | '.join(suffixes)}" if suffixes else "")
+        cls_tag = f" [{context.object_class}]" if context.object_class != "person" else ""
+        label = f"ID:{context.global_id}{cls_tag}" + (f" {' | '.join(suffixes)}" if suffixes else "")
         return AnnotationSpec(bbox=context.bbox, global_id=context.global_id, label=label, color=color)

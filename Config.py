@@ -14,7 +14,7 @@ class Config:
 
     # === YOLO DETECTION PARAMETERS (ultralytics + torchvision) ===
     YOLO_MODEL_PATH = "models/yolo26n.pt"
-    YOLO_TARGET_CLASSES = (0,)       # COCO class IDs to detect (0 = "person"; add others if needed)
+    YOLO_TARGET_CLASSES = (0,)       # COCO class IDs to detect (0 = "person"; () = all classes)
     YOLO_CONF_THRESHOLD = 0.40       # Confidence threshold for person tracking
     YOLO_INIT_CONF = 0.48            # Minimum confidence required to confirm a brand-new person track
     YOLO_CONF_LOW = 0.34             # Minimum confidence kept after GPU post-processing
@@ -25,6 +25,12 @@ class Config:
     MIN_BOX_HEIGHT = 34
     MIN_ASPECT_RATIO = 0.18          # min (width / height)
     MAX_ASPECT_RATIO = 0.95          # max (width / height) - humans are taller than wide
+
+    # Geometric bounding-box validation for non-person COCO classes (e.g. 16 = "dog", 2 = "car", 63 = "laptop")
+    OBJECT_MIN_BOX_WIDTH = 14
+    OBJECT_MIN_BOX_HEIGHT = 14
+    OBJECT_MIN_ASPECT_RATIO = 0.15
+    OBJECT_MAX_ASPECT_RATIO = 5.0
 
     # === DEEPSORT TRACKING PARAMETERS (deep-sort-realtime) ===
     DEEPSORT_MAX_AGE = 90            # Max missed frames before a local track is deleted

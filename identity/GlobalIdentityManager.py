@@ -77,7 +77,8 @@ class GlobalIdentityManager(IIdentityRepository):
             "merged_cameras": row.get("merged_cameras") or (self.cluster_manager.get_cluster_label(cam_id) if cam_id else ""),
             "cameras_path": row.get("cameras_path") or path, "reid_similarity_pct": reid_sim_pct,
             "people_in_camera": int(src.get("people_in_camera", max(1, len(self.identities)))),
-            "object_class": str(src.get("object_class", "person")), "class_id": int(src.get("class_id", 0)),
+            "object_class": str(row.get("object_class") or src.get("object_class") or (ident.object_class if ident else "person")),
+            "class_id": int(row["class_id"] if "class_id" in row else src.get("class_id", ident.class_id if ident else 0)),
             "confidence_pct": float(src.get("confidence_pct", 100.0)), "limiares_percentuais": limiares,
             "camera_summary": dict(src.get("camera_summary", {})), "yolo": dict(src.get("yolo", {})), "deepsort": dict(src.get("deepsort", {})),
         })
@@ -128,10 +129,10 @@ class GlobalIdentityManager(IIdentityRepository):
         eff = max(0.0, app_dist - 0.035) if bonus else app_dist
         return eff if eff < self.inter_camera_threshold else None
 
-    def _find_best_matching_identity(self, new_feature_vector: np.ndarray, bbox: list[float], cam_id: str, current_time: float, active_global_ids: set[int], max_candidate_id: Optional[int] = None) -> tuple[Optional[int], float, float]:
+    def _find_best_matching_identity(self, new_feature_vector: np.ndarray, bbox: list[float], cam_id: str, current_time: float, active_global_ids: set[int], max_candidate_id: Optional[int] = None, class_id: Optional[int] = None) -> tuple[Optional[int], float, float]:
         best_id, best_dist, best_raw = None, float("inf"), 0.0
         for gid, ident in self.identities.items():
-            if (max_candidate_id is not None and gid >= max_candidate_id) or (gid in active_global_ids) or ((current_time - ident.last_seen) > self.max_time_lost):
+            if (max_candidate_id is not None and gid >= max_candidate_id) or (gid in active_global_ids) or ((current_time - ident.last_seen) > self.max_time_lost) or (class_id is not None and ident.class_id != class_id):
                 continue
             raw_dist = ident.match_score(new_feature_vector, cam_id=cam_id)
             eff = self._score_same_camera(ident, cam_id, bbox, raw_dist, current_time - ident.last_seen) if ident.current_camera == cam_id else self._score_cross_camera(ident, cam_id, raw_dist, current_time)
@@ -186,25 +187,25 @@ class GlobalIdentityManager(IIdentityRepository):
             self._log_event("CAMERA_TRANSITION", match_id, cam_id, old_cam, cam_id, prev_seen, current_time, raw_dist, msg)
         return match_id
 
-    def get_or_create_global_id(self, new_feature_vector: np.ndarray, bbox: list[float], cam_id: str, current_time: float, active_global_ids: Optional[set[int]] = None) -> int:
+    def get_or_create_global_id(self, new_feature_vector: np.ndarray, bbox: list[float], cam_id: str, current_time: float, active_global_ids: Optional[set[int]] = None, object_class: str = "person", class_id: int = 0) -> int:
         with self._lock:
             self.cluster_manager.find(cam_id)
             self._cleanup_old_identities(current_time)
-            match_id, _, raw_dist = self._find_best_matching_identity(new_feature_vector, bbox, cam_id, current_time, active_global_ids or set())
+            match_id, _, raw_dist = self._find_best_matching_identity(new_feature_vector, bbox, cam_id, current_time, active_global_ids or set(), class_id=int(class_id))
             if match_id is not None:
                 return self._update_matched_identity(match_id, new_feature_vector, bbox, cam_id, current_time, raw_dist)
             new_id = self.next_global_id
-            self.identities[new_id] = GlobalIdentity(new_id, new_feature_vector, bbox, cam_id, current_time)
+            self.identities[new_id] = GlobalIdentity(new_id, new_feature_vector, bbox, cam_id, current_time, object_class=object_class, class_id=int(class_id))
             self.next_global_id += 1
-            msg = f"Nova pessoa detectada -> Criado ID {new_id} na câmara '{cam_id}'"
+            msg = f"Novo objeto '{object_class}' detectado -> Criado ID {new_id} na câmara '{cam_id}'"
             logging.info(f"Re-ID Evento: {msg}")
-            self._log_event("PERSON_DETECTED", new_id, cam_id, "Entrada", cam_id, current_time, current_time, 0.0, msg)
+            self._log_event("PERSON_DETECTED", new_id, cam_id, "Entrada", cam_id, current_time, current_time, 0.0, msg, object_class=object_class, class_id=int(class_id))
             return new_id
 
     def _try_consolidate_provisional(self, gid: int, ident: GlobalIdentity, feat: Optional[np.ndarray], bbox: list[float], cam_id: str, current_time: float, active_ids: set[int]) -> Optional[int]:
         if feat is None or gid <= 1 or (current_time - ident.first_seen) > 15.0 or len(ident.passage_records) != 1 or ident.passage_records[0].get("origin_camera") != "Entrada":
             return None
-        match_id, _, raw_dist = self._find_best_matching_identity(feat, bbox, cam_id, current_time, set(active_ids) | {gid}, max_candidate_id=gid)
+        match_id, _, raw_dist = self._find_best_matching_identity(feat, bbox, cam_id, current_time, set(active_ids) | {gid}, max_candidate_id=gid, class_id=ident.class_id)
         if match_id is None:
             return None
         return self._merge_provisional_into_existing(gid, match_id, feat, bbox, cam_id, current_time, raw_dist)

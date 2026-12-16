@@ -18,8 +18,9 @@ class StabilizedTrack(Track):
         self.smooth_ltrb = list(super().to_ltrb(orig=True))
         self.max_conf = float(self.det_conf or 0.0)
         self.last_appearance_sim = 1.0
-        self.is_isolated_track = True
-        self.class_id = 0
+        meta = self.others if isinstance(self.others, dict) else {}
+        self.is_isolated_track = bool(meta.get("isolated", True))
+        self.class_id = int(meta.get("class_id", 0))
 
     @staticmethod
     def _normalize(vec: np.ndarray) -> np.ndarray:
@@ -36,7 +37,7 @@ class StabilizedTrack(Track):
             self.mean[4:8] = 0.0
 
         super().predict(kf)
-        self.mean[2] = float(np.clip(self.mean[2], 0.14, 2.85))
+        self.mean[2] = float(np.clip(self.mean[2], 0.14, 4.5))
         self.mean[3] = max(16.0, float(self.mean[3]))
         self._update_coasting_box()
 
