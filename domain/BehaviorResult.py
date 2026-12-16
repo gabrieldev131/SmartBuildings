@@ -14,3 +14,4 @@ class BehaviorResult:
     duration_seconds: float = 0.0
     details: str = ""
     telemetry: dict[str, Any] = field(default_factory=dict)
+    params: dict[str, Any] = field(default_factory=dict)

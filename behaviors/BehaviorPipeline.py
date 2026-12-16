@@ -3,6 +3,7 @@ from typing import Optional
 from behaviors.BehaviorRegistry import BehaviorRegistry
 from domain.AnnotationSpec import AnnotationSpec
 from domain.BehaviorResult import BehaviorResult
+from domain.ParameterSchema import ParameterSchema
 from domain.TrackContext import TrackContext
 from interfaces.IBehaviorAnalyzer import IBehaviorAnalyzer
 
@@ -12,6 +13,7 @@ class BehaviorPipeline:
 
     def __init__(self, config, analyzers: Optional[list[IBehaviorAnalyzer]] = None):
         self.config = config
+        self.schema = ParameterSchema.from_config(config)
         self.default_color = getattr(config, "COLOR_MOVING", (0, 255, 0))
         self.analyzers = list(analyzers) if analyzers is not None else BehaviorRegistry.create_all(config)
         self._prev_active_state: dict[tuple[int, str], bool] = {}
@@ -26,7 +28,7 @@ class BehaviorPipeline:
         if global_manager is None or not result.event_type:
             return
         if (result.is_active or was_active or force_sync) and hasattr(global_manager, "record_behavior_event"):
-            telemetry = result.telemetry or context.to_telemetry_dict()
+            telemetry = result.telemetry or context.to_telemetry_dict(self.schema)
             global_manager.record_behavior_event(
                 global_id=context.global_id, cam_id=context.cam_id, behavior_name=result.name,
                 event_type=result.event_type, is_active=result.is_active,
@@ -39,6 +41,8 @@ class BehaviorPipeline:
         color = self.default_color
         for analyzer in self.analyzers:
             result = analyzer.analyze(context)
+            if result.params:
+                context.update_params(self.schema.filter_params(result.params))
             if result.is_active and result.label_suffix:
                 suffixes.append(result.label_suffix)
             if result.is_active and result.color_override is not None:

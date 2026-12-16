@@ -26,7 +26,9 @@ SmartBuildings/
 │   ├── BoundingBox.py                       # Value Object de caixa delimitadora [x1, y1, x2, y2]
 │   ├── FramePacket.py                       # Value Object de frame decodificado e metadados
 │   ├── TrackContext.py                      # Contexto enriquecido com 100% dos dados do YOLO, DeepSort, Câmera e Limiares (%)
-│   ├── BehaviorResult.py                    # Resultado padronizado retornado pelos plugins (inclui payload `telemetry`)
+│   ├── BehaviorResult.py                    # Resultado padronizado retornado pelos plugins (inclui payload `telemetry` e `params`)
+│   ├── ParameterSpec.py                     # Especificação declarativa de um parâmetro (tipo, default, fonte, CSV/Kafka)
+│   ├── ParameterSchema.py                   # Schema centralizado que propaga/filtra parâmetros em toda a pipeline
 │   ├── AnnotationSpec.py                    # Especificação visual (label + cor BGR) para renderização no HUD
 │   └── GlobalIdentity.py                    # Entidade de identidade global (EMA + Galeria multi-pose + Histórico)
 │
@@ -266,6 +268,45 @@ class MeuAlertaAnalyzer(IBehaviorAnalyzer):
             event_type="MEU_EVENTO",
             telemetry=payload_completo,
         )
+```
+
+### Como Adicionar, Alterar ou Remover Parâmetros em 1 Único Lugar (`Config.py`)
+
+Não é mais necessário editar `TrackContext`, `Calma_NathaliaProducer`, `GlobalIdentityManager`, `ExportPipeline`, `CsvTrajectoryExporter` ou `KafkaEventExporter` para gerenciar parâmetros. Tudo é controlado declarativamente em [`Config.py`](file:///home/gabriel/Documents/vscode/python/SmartBuildings/Config.py) via `TELEMETRY_PARAMETERS`, `CSV_BASE_FIELDS`, `KAFKA_EXCLUDED_FIELDS` e `KAFKA_INCLUDED_FIELDS`:
+
+```python
+# Em Config.py -> TELEMETRY_PARAMETERS:
+
+# 1. Adicionar um parâmetro extraído do YOLO / DeepSort / Câmera (APENAS 1 arquivo: Config.py)
+"speed_px_per_sec": {
+    "default": 0.0,
+    "type": float,
+    "source": "deepsort.speed_px_per_sec",
+    "round_digits": 2,
+    "csv_format": "{:.2f}",
+    "include_in_kafka": True,
+    "include_in_csv": True,
+    "details_label": "Vel",
+},
+
+# 2. Adicionar um parâmetro produzido por um plugin (ex: RestrictedZoneAnalyzer)
+#    No plugin, retorne BehaviorResult(..., params={"in_restricted_zone": True})
+#    E declare aqui em Config.py:
+"in_restricted_zone": {
+    "default": False,
+    "type": bool,
+    "emit_on_change": True,
+    "reset_on_camera_switch": True,
+    "include_in_kafka": True,
+    "include_in_csv": True,
+    "details_label": "ZonaRestrita",
+},
+
+# 3. Remover/desativar um parâmetro (APENAS 1 arquivo: Config.py)
+#    Basta remover a chave de TELEMETRY_PARAMETERS ou definir "enabled": False.
+
+# 4. Filtrar campos nativos enviados ao Kafka (APENAS 1 arquivo: Config.py)
+KAFKA_EXCLUDED_FIELDS = ("yolo", "deepsort")  # Ou use KAFKA_INCLUDED_FIELDS = ("event_type", "global_id", "is_stopped")
 ```
 
 ---

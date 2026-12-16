@@ -25,11 +25,20 @@ class TrackContext:
     frame_number: int = 0
     frame_width: int = 640
     frame_height: int = 480
-    is_stopped: bool = False
-    stopped_seconds: float = 0.0
+    params: dict[str, Any] = field(default_factory=dict)
     yolo_metrics: dict[str, Any] = field(default_factory=dict)
     deepsort_metrics: dict[str, Any] = field(default_factory=dict)
     limiares_percentuais: dict[str, float] = field(default_factory=dict)
+
+    def set_param(self, name: str, value: Any) -> None:
+        self.params[name] = value
+
+    def get_param(self, name: str, default: Any = None) -> Any:
+        return self.params.get(name, default)
+
+    def update_params(self, values: dict[str, Any]) -> None:
+        if values:
+            self.params.update(values)
 
     def camera_summary(self) -> dict[str, Any]:
         occ_pct = self.limiares_percentuais.get("camera_occupancy_pct", 0.0)
@@ -46,18 +55,19 @@ class TrackContext:
             "camera_occupancy_pct": occ_pct,
         }
 
-    def to_telemetry_dict(self) -> dict[str, Any]:
-        return {
+    def to_telemetry_dict(self, schema=None) -> dict[str, Any]:
+        base = {
             "global_id": self.global_id, "local_id": self.local_id, "camera_id": self.cam_id,
             "timestamp": round(self.current_time, 3), "object_class": self.object_class,
             "class_id": self.class_id, "people_in_camera": self.people_in_camera,
             "confidence": round(self.confidence, 4),
             "confidence_pct": round(self.confidence * 100.0, 2),
-            "is_stopped": bool(self.is_stopped),
-            "stopped_seconds": round(float(self.stopped_seconds), 3),
             "bbox_xyxy": [round(float(x), 2) for x in self.bbox],
             "camera_summary": self.camera_summary(),
             "limiares_percentuais": dict(self.limiares_percentuais),
             "yolo": dict(self.yolo_metrics),
             "deepsort": dict(self.deepsort_metrics),
         }
+        extra = schema.resolve_all(self.params, base, compute_ctx=base) if schema is not None else dict(self.params)
+        base.update(extra)
+        return base

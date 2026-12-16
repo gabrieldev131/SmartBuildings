@@ -61,6 +61,46 @@ class Config:
     KAFKA_EVENTS_TOPIC = "Calma_Nathalia"
     KAFKA_TELEMETRY_INTERVAL_SEC = 0.25
 
+    # === CENTRALIZED PARAMETER SCHEMA (Add / Edit / Delete parameters in ONE place) ===
+    # All entries here propagate automatically through TrackContext, BehaviorPipeline,
+    # CalmaNathaliaProducer, GlobalIdentityManager, ExportPipeline, CSV, and Kafka.
+    # - Add a behavior param: declare it here and return `params={"my_param": val}` in BehaviorResult.
+    # - Add a YOLO/DeepSort/Camera param: set `"source": "deepsort.speed_px_per_sec"` (no other files needed!).
+    # - Delete a param: remove its key here (or set `"enabled": False`).
+    TELEMETRY_PARAMETERS = {
+        "is_stopped": {
+            "default": False,
+            "type": bool,
+            "emit_on_change": True,
+            "reset_on_camera_switch": True,
+            "include_in_kafka": True,
+            "include_in_csv": True,
+            "details_label": "Parado",
+            "positive_from": "stopped_seconds",
+        },
+        "stopped_seconds": {
+            "default": 0.0,
+            "type": float,
+            "round_digits": 3,
+            "csv_format": "{:.3f}",
+            "reset_on_camera_switch": True,
+            "include_in_kafka": True,
+            "include_in_csv": True,
+        },
+    }
+
+    # Base CSV columns (enabled TELEMETRY_PARAMETERS with include_in_csv=True are injected automatically)
+    CSV_BASE_FIELDS = (
+        "event_index", "event_type", "global_id", "camera_id", "origin_camera", "next_camera",
+        "ambiente_id", "merged_cameras", "cameras_path", "people_in_camera", "object_class",
+        "confidence_pct", "reid_similarity_pct", "timestamp_in", "timestamp_out",
+        "datetime_in", "datetime_out", "duration_seconds", "reid_distance", "details",
+    )
+
+    # Kafka payload field filtering (exclude built-in/custom fields or set KAFKA_INCLUDED_FIELDS to a whitelist tuple)
+    KAFKA_EXCLUDED_FIELDS = ()
+    KAFKA_INCLUDED_FIELDS = None
+
     # === UI & PRESENTATION ===
     DISPLAY_ENABLED = True
     DISPLAY_GRID_VIEW = False

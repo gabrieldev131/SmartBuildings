@@ -30,16 +30,15 @@ class RestrictedZoneAnalyzer(IBehaviorAnalyzer):
         key = (context.global_id, context.cam_id)
         if not self._is_inside(context.bbox):
             self.entered_since.pop(key, None)
-            return BehaviorResult(name="restricted_zone", is_active=False, event_type="ZONE_INTRUSION")
-
+            return BehaviorResult(
+                name="restricted_zone", is_active=False, event_type="ZONE_INTRUSION",
+                params={"in_restricted_zone": False, "restricted_zone_seconds": 0.0},
+            )
         self.entered_since.setdefault(key, context.current_time)
         elapsed = context.current_time - self.entered_since[key]
         return BehaviorResult(
-            name="restricted_zone",
-            is_active=True,
-            label_suffix="ZONA RESTRITA",
-            color_override=(0, 165, 255),
-            event_type="ZONE_INTRUSION",
-            duration_seconds=elapsed,
+            name="restricted_zone", is_active=True, label_suffix="ZONA RESTRITA",
+            color_override=(0, 165, 255), event_type="ZONE_INTRUSION", duration_seconds=elapsed,
             details=f"Pessoa ID {context.global_id} na zona restrita em '{context.cam_id}' ({elapsed:.1f}s)",
+            params={"in_restricted_zone": True, "restricted_zone_seconds": elapsed},
         )
